@@ -3,6 +3,7 @@ package io.quarkus.fs.util.rozip;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
@@ -103,31 +104,38 @@ final class CompactEntryTable {
      *
      * @param cdBytes the raw central directory bytes; entry names are normalized in place
      * @param cdSize the number of valid bytes in {@code cdBytes}
-     * @param totalEntries the declared number of entries
+     * @param totalEntries the declared number of entries, used only to size the arrays;
+     *        every header in the central directory is read
      * @param cdOffset the absolute file offset of the central directory (for error messages)
      * @return a new compact entry table
      * @throws IOException if the central directory is malformed
      */
     static CompactEntryTable buildFromCentralDirectory(byte[] cdBytes, int cdSize,
             long totalEntries, long cdOffset) throws IOException {
-        int count = (int) Math.min(totalEntries, Integer.MAX_VALUE);
-        if (count == 0) {
+        if (cdSize < CD_HEADER_SIZE) {
             return empty();
         }
 
-        int[] nameStarts = new int[count];
-        int[] nameLens = new int[count];
-        long[] tmpLocalHeaderOffsets = new long[count];
-        long[] tmpCompressedSizes = new long[count];
-        long[] tmpUncompressedSizes = new long[count];
-        int[] tmpCrc32Values = new int[count];
-        long[] tmpLastModifiedTimes = new long[count];
-        byte[] tmpCompressionMethods = new byte[count];
-        BitSet tmpDirectories = new BitSet(count);
+        // Like the JDK, read every header in the central directory rather than as many as
+        // declared. Without ZIP64 records, the 16-bit count of an archive with more than
+        // 65535 entries wraps around. The count only sizes the arrays, and only up to the
+        // number of headers the central directory can hold, so that a corrupt count can't
+        // cause a huge allocation.
+        int maxEntries = cdSize / CD_HEADER_SIZE;
+        int capacity = totalEntries >= 0 && totalEntries < maxEntries ? (int) totalEntries : maxEntries;
+        int[] nameStarts = new int[capacity];
+        int[] nameLens = new int[capacity];
+        long[] tmpLocalHeaderOffsets = new long[capacity];
+        long[] tmpCompressedSizes = new long[capacity];
+        long[] tmpUncompressedSizes = new long[capacity];
+        int[] tmpCrc32Values = new int[capacity];
+        long[] tmpLastModifiedTimes = new long[capacity];
+        byte[] tmpCompressionMethods = new byte[capacity];
+        BitSet tmpDirectories = new BitSet(capacity);
 
         int actualCount = 0;
         int pos = 0;
-        for (int i = 0; i < count && pos + CD_HEADER_SIZE <= cdSize; i++) {
+        while (pos + CD_HEADER_SIZE <= cdSize) {
             if (LittleEndian.readInt32(cdBytes, pos) != ZipCentralDirectory.CENTRAL_DIR_SIG) {
                 throw new IOException(
                         "Invalid central directory entry signature at offset " + (cdOffset + pos));
@@ -179,6 +187,19 @@ final class CompactEntryTable {
                 continue;
             }
 
+            if (actualCount == capacity) {
+                // More entries than declared: make room for as many as the rest of the
+                // central directory can hold
+                capacity = actualCount + (cdSize - pos) / CD_HEADER_SIZE;
+                nameStarts = Arrays.copyOf(nameStarts, capacity);
+                nameLens = Arrays.copyOf(nameLens, capacity);
+                tmpLocalHeaderOffsets = Arrays.copyOf(tmpLocalHeaderOffsets, capacity);
+                tmpCompressedSizes = Arrays.copyOf(tmpCompressedSizes, capacity);
+                tmpUncompressedSizes = Arrays.copyOf(tmpUncompressedSizes, capacity);
+                tmpCrc32Values = Arrays.copyOf(tmpCrc32Values, capacity);
+                tmpLastModifiedTimes = Arrays.copyOf(tmpLastModifiedTimes, capacity);
+                tmpCompressionMethods = Arrays.copyOf(tmpCompressionMethods, capacity);
+            }
             nameStarts[actualCount] = nameStart;
             nameLens[actualCount] = nameLen;
 
