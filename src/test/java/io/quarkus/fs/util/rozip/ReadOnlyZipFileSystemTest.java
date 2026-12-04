@@ -1425,6 +1425,48 @@ class ReadOnlyZipFileSystemTest {
         }
     }
 
+    @Test
+    void readNonZip64ArchiveWithMoreThan65535Entries() throws IOException {
+        // Without ZIP64 records, the 16-bit EOCD entry count wraps around: it is 0
+        // for 65536 entries and 3 for 65539 entries
+        for (int count : new int[] { 0x10000, 0x10003 }) {
+            Path zip = tempDir.resolve(count + "-entries.zip");
+            Files.write(zip, buildStoredArchiveWithoutZip64(count));
+
+            try (FileSystem fs = ReadOnlyZipFileSystem.open(zip)) {
+                assertEquals("data0", Files.readString(fs.getPath("/entry0.txt")));
+                int last = count - 1;
+                assertEquals("data" + last, Files.readString(fs.getPath("/entry" + last + ".txt")));
+                try (Stream<Path> stream = Files.list(fs.getPath("/"))) {
+                    assertEquals(count, stream.count());
+                }
+            }
+        }
+    }
+
+    @Test
+    void readZip64ArchiveWithEntryCountTooLargeForCentralDirectory() throws IOException {
+        byte[] content = "zip64 content".getBytes(StandardCharsets.UTF_8);
+        // -1 is the unsigned 64-bit count 0xFFFFFFFFFFFFFFFF
+        for (long count : new long[] { Long.MAX_VALUE, -1L }) {
+            byte[] archive = buildZip64Archive("hello.txt", content);
+            // the ZIP64 EOCD record is followed by the locator and the EOCD record
+            int zip64EocdOffset = archive.length - 22 - 20 - 56;
+            ByteBuffer.wrap(archive).order(ByteOrder.LITTLE_ENDIAN)
+                    .putLong(zip64EocdOffset + 24, count) // total entries on this disk
+                    .putLong(zip64EocdOffset + 32, count); // total entries
+            Path zip = tempDir.resolve("count-" + count + ".zip");
+            Files.write(zip, archive);
+
+            try (FileSystem fs = ReadOnlyZipFileSystem.open(zip)) {
+                assertEquals("zip64 content", Files.readString(fs.getPath("/hello.txt")));
+                try (Stream<Path> stream = Files.list(fs.getPath("/"))) {
+                    assertEquals(1, stream.count());
+                }
+            }
+        }
+    }
+
     // -- Extended timestamps --
 
     @Test
@@ -1897,7 +1939,8 @@ class ReadOnlyZipFileSystemTest {
     /**
      * Builds a STORED archive with entries {@code entry<i>.txt} containing
      * {@code data<i>}, ending with a standard EOCD record only, without any
-     * ZIP64 records.
+     * ZIP64 records. The EOCD entry count holds the low 16 bits of
+     * {@code entryCount}.
      */
     private static byte[] buildStoredArchiveWithoutZip64(int entryCount) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
